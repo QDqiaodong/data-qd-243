@@ -9,6 +9,13 @@ Interchangeable execution-slot reservations for not-yet-started tasks:
     pool, receipt = store.start_reserved(rid, token)
     store.cancel_reservation(rid)
 
+Retiring a producer by moving its receipts into a local cold SQLite file:
+    moved = store.archive_receipts("producer", "producer.sqlite",
+                                   before_switch=hook)
+Retired tokens then replay from the cold archive (KeyConflict on changed
+inputs, ProducerRetired for never-used tokens, ArchiveUnavailable when the
+archive itself cannot be read).
+
 Optional bounded change feed:
     store.enable_feed(capacity)
     store.subscribe("audit" | "mirror")
@@ -21,7 +28,10 @@ whole operation, never half of one.
 """
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
+import os
 import sqlite3
+import uuid
 
 
 class KeyConflict(ValueError):
@@ -48,6 +58,23 @@ class UnknownReservation(Exception):
     """The token is new but no pending reservation carries that id."""
 
 
+class ProducerRetired(Exception):
+    """The token is new, but its producer is retired and its cold archive
+    confirms the token was never used."""
+
+
+class ArchiveUnavailable(Exception):
+    """A registered cold archive is missing, unreadable or does not match
+    its registry entry. The token's status is unknown, so it is never treated
+    as absent."""
+
+
+class ArchiveChanged(Exception):
+    """The retired producer committed new receipts between the first copy and
+    the final switch. Routing was not changed and the producer stays writable;
+    retry against a fresh target."""
+
+
 @dataclass(frozen=True)
 class Receipt:
     value: int
@@ -72,6 +99,11 @@ _SUB_COLUMNS = (
     "kind, epoch, mode, progress, base_seq, retain_floor, "
     "del_epoch, del_through"
 )
+
+# Archive limits; see Intake.archive_receipts.
+_MAX_ARCHIVE_PRODUCERS = 16
+_MAX_ARCHIVE_ROWS = 4096
+_MAX_PRODUCER_NAME = 32
 
 
 class Intake:
@@ -108,6 +140,15 @@ class Intake:
                     pool TEXT NOT NULL,
                     PRIMARY KEY(reservation_id, pool)
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS archive_meta(
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS archive_registry(
+                    producer TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    hot_id TEXT NOT NULL,
+                    archive_id TEXT NOT NULL
+                );
                 COMMIT;
             """)
 
@@ -169,6 +210,355 @@ class Intake:
             "SELECT low, high FROM bounds WHERE counter = ?", (counter,)
         ).fetchone()
         return row  # None means the full signed 64-bit range applies
+
+    # ------------------------------------------------------------ archives
+
+    @staticmethod
+    def _validate_producer(producer):
+        # Producer names follow the identifier rules but are capped at 32
+        # characters and may never contain "/", since the producer owns every
+        # token starting with its name plus a literal "/".
+        if (
+            type(producer) is not str
+            or not producer
+            or len(producer) > _MAX_PRODUCER_NAME
+            or "/" in producer
+            or "\0" in producer
+        ):
+            raise ValueError("invalid producer name")
+
+    def _validate_archive_target(self, target):
+        if isinstance(target, bytes) or not isinstance(
+            target, (str, os.PathLike)
+        ):
+            raise ValueError(
+                "archive target must be a path to a new local SQLite file"
+            )
+        if not str(target):
+            raise ValueError(
+                "archive target must be a path to a new local SQLite file"
+            )
+        try:
+            absolute = Path(target).resolve(strict=False)
+            hot_absolute = Path(self._path).resolve(strict=False)
+        except (OSError, ValueError) as exc:
+            raise ValueError("invalid archive target path") from exc
+        if absolute == hot_absolute:
+            raise ValueError("archive target must not be the hot database")
+        try:
+            if absolute.exists():
+                raise ValueError("archive target already exists")
+            if not absolute.parent.is_dir():
+                raise ValueError(
+                    "archive target directory does not exist"
+                )
+        except OSError as exc:
+            raise ValueError("invalid archive target path") from exc
+        return str(absolute)
+
+    @staticmethod
+    def _escape_like(text):
+        return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+    def _producer_receipts(self, db, producer):
+        """All receipts whose token starts with ``producer + "/"``.
+
+        The match is a literal prefix, not a regex or a bare SQL wildcard:
+        LIKE is used only with an escaped pattern so the token primary key can
+        drive a range scan, and every row is re-checked in Python.
+        """
+        prefix = producer + "/"
+        pattern = self._escape_like(prefix) + "%"
+        rows = db.execute(
+            "SELECT token, counter, delta, value FROM receipts "
+            "WHERE token LIKE ? ESCAPE '!' ORDER BY token",
+            (pattern,),
+        ).fetchall()
+        return [row for row in rows if row[0].startswith(prefix)]
+
+    @staticmethod
+    def _open_cold_ro(path):
+        # A read-only URI connection can never write into a cold file.
+        uri = Path(path).as_uri() + "?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+
+    @staticmethod
+    def _load_cold_meta(cold):
+        tables = {
+            row[0]
+            for row in cold.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if tables != {"cold_meta", "cold_receipts"}:
+            raise ArchiveUnavailable(
+                "cold archive has an unexpected table layout"
+            )
+        meta = dict(cold.execute("SELECT key, value FROM cold_meta"))
+        for key in ("hot_id", "archive_id", "producer", "count"):
+            if key not in meta:
+                raise ArchiveUnavailable(
+                    f"cold archive is missing its {key} marker"
+                )
+        return meta
+
+    def _check_cold_identity(self, cold, entry):
+        producer, _path, hot_id, archive_id = entry
+        meta = self._load_cold_meta(cold)
+        if (
+            meta["hot_id"] != hot_id
+            or meta["archive_id"] != archive_id
+            or meta["producer"] != producer
+        ):
+            raise ArchiveUnavailable(
+                "cold archive does not match its registry entry"
+            )
+
+    def _verify_cold_file(self, entry, expected_count):
+        """Open the cold file read-only and prove it is a complete, matching
+        archive before any hot routing change may commit."""
+        producer, _path, _hot_id, _archive_id = entry
+        prefix = producer + "/"
+        try:
+            with closing(self._open_cold_ro(entry[1])) as cold:
+                self._check_cold_identity(cold, entry)
+                meta = dict(cold.execute("SELECT key, value FROM cold_meta"))
+                count = cold.execute(
+                    "SELECT COUNT(*) FROM cold_receipts"
+                ).fetchone()[0]
+                if str(count) != meta["count"] or count != expected_count:
+                    raise ArchiveUnavailable(
+                        "cold archive receipt count does not match its marker"
+                    )
+                stray = cold.execute(
+                    "SELECT COUNT(*) FROM cold_receipts "
+                    "WHERE substr(token, 1, ?) <> ?",
+                    (len(prefix), prefix),
+                ).fetchone()[0]
+                if stray:
+                    raise ArchiveUnavailable(
+                        "cold archive contains receipts of another producer"
+                    )
+        except ArchiveUnavailable:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise ArchiveUnavailable(
+                "cold archive cannot be opened or read"
+            ) from exc
+
+    def _cold_lookup(self, entry, token):
+        """Return the stored ``(counter, delta, value)`` for a token routed to
+        a retired producer's cold archive, or None when the archive is
+        readable and definitely does not contain it."""
+        try:
+            with closing(self._open_cold_ro(entry[1])) as cold:
+                self._check_cold_identity(cold, entry)
+                return cold.execute(
+                    "SELECT counter, delta, value FROM cold_receipts "
+                    "WHERE token = ?",
+                    (token,),
+                ).fetchone()
+        except ArchiveUnavailable:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise ArchiveUnavailable(
+                "cold archive cannot be opened or read"
+            ) from exc
+
+    def _cold_lookup_cached(self, entry, token, cache):
+        """Variant keeping one verified read-only connection per producer for
+        the duration of a backfill transaction."""
+        producer = entry[0]
+        held = cache.get(producer)
+        if isinstance(held, ArchiveUnavailable):
+            raise held
+        if held is None:
+            try:
+                cold = self._open_cold_ro(entry[1])
+                self._check_cold_identity(cold, entry)
+            except ArchiveUnavailable as exc:
+                cache[producer] = exc
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                failure = ArchiveUnavailable(
+                    "cold archive cannot be opened or read"
+                )
+                cache[producer] = failure
+                raise failure from exc
+            cache[producer] = cold
+        else:
+            cold = held
+        try:
+            return cold.execute(
+                "SELECT counter, delta, value FROM cold_receipts "
+                "WHERE token = ?",
+                (token,),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise ArchiveUnavailable(
+                "cold archive cannot be opened or read"
+            ) from exc
+
+    def _retired_owner(self, db, token):
+        """Return the registry entry of the retired producer that owns this
+        token, or None when no archive route applies.
+
+        Producer names cannot contain "/", so at most one prefix can match;
+        the registry never holds more than 16 entries.
+        """
+        entries = db.execute(
+            "SELECT producer, path, hot_id, archive_id "
+            "FROM archive_registry ORDER BY producer"
+        ).fetchall()
+        for producer, path, hot_id, archive_id in entries:
+            if token.startswith(producer + "/"):
+                return producer, path, hot_id, archive_id
+        return None
+
+    def archive_receipts(self, producer, target, *, before_switch=None):
+        """Move one retired producer's receipts out of the hot database into a
+        caller-owned local SQLite cold archive.
+
+        Returns the number of receipt rows moved (zero is a valid empty
+        archive). On success the hot registry routes the producer's tokens to
+        ``target`` and every archived row is deleted from the hot database in
+        the same final transaction; counters, subscriptions and change
+        sequence numbers are untouched.
+        """
+        self._validate_producer(producer)
+        target_path = self._validate_archive_target(target)
+        if before_switch is not None and not callable(before_switch):
+            raise ValueError("before_switch must be callable")
+
+        # Phase 1: a short write transaction validates the request against the
+        # current routing and takes an ordered snapshot. It commits before any
+        # cold-file work, so the hot write lock is never held while copying.
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                archived = db.execute(
+                    "SELECT 1 FROM archive_registry WHERE producer = ?",
+                    (producer,),
+                ).fetchone()
+                if archived is not None:
+                    raise ValueError("producer is already archived")
+                producer_count = db.execute(
+                    "SELECT COUNT(*) FROM archive_registry"
+                ).fetchone()[0]
+                if producer_count >= _MAX_ARCHIVE_PRODUCERS:
+                    raise ValueError(
+                        f"at most {_MAX_ARCHIVE_PRODUCERS} producers may be "
+                        "archived per database"
+                    )
+                snapshot = self._producer_receipts(db, producer)
+                if len(snapshot) > _MAX_ARCHIVE_ROWS:
+                    raise ValueError(
+                        f"at most {_MAX_ARCHIVE_ROWS} receipts may be archived "
+                        "in one call"
+                    )
+                row = db.execute(
+                    "SELECT value FROM archive_meta WHERE key = 'hot_id'"
+                ).fetchone()
+                if row is None:
+                    # The stable identity of this hot database; generated once
+                    # and reused by every later archive out of it.
+                    hot_id = uuid.uuid4().hex
+                    db.execute(
+                        "INSERT INTO archive_meta VALUES ('hot_id', ?)",
+                        (hot_id,),
+                    )
+                else:
+                    hot_id = row[0]
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+        # Phase 2: build the complete cold file without any hot write lock,
+        # then reopen it read-only to prove it is durable and readable. An
+        # existing target is never opened for writing, hence never overwritten.
+        archive_id = uuid.uuid4().hex
+        entry = (producer, target_path, hot_id, archive_id)
+        try:
+            with closing(sqlite3.connect(target_path)) as cold, cold:
+                cold.executescript("""
+                    CREATE TABLE cold_meta(
+                        key TEXT PRIMARY KEY, value TEXT NOT NULL
+                    );
+                    CREATE TABLE cold_receipts(
+                        token TEXT PRIMARY KEY, counter TEXT NOT NULL,
+                        delta INTEGER NOT NULL, value INTEGER NOT NULL
+                    ) WITHOUT ROWID;
+                """)
+                cold.executemany(
+                    "INSERT INTO cold_receipts VALUES (?, ?, ?, ?)",
+                    snapshot,
+                )
+                cold.executemany(
+                    "INSERT INTO cold_meta VALUES (?, ?)",
+                    [
+                        ("hot_id", hot_id),
+                        ("archive_id", archive_id),
+                        ("producer", producer),
+                        ("count", str(len(snapshot))),
+                    ],
+                )
+            self._verify_cold_file(entry, len(snapshot))
+        except BaseException:
+            # An unregistered cold file can never become authoritative; leave
+            # it for the caller to remove and keep the hot database as the
+            # sole source of truth.
+            raise
+
+        # Phase 3: the single switch-point hook. No hot write transaction is
+        # open here, so other connections can keep writing while it runs.
+        if before_switch is not None:
+            before_switch()
+
+        # Phase 4: the only remaining hot write transaction. Routing insertion
+        # and receipt deletion commit together; any failure rolls both back.
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                # Re-prove the cold file immediately before trusting it.
+                self._verify_cold_file(entry, len(snapshot))
+                archived = db.execute(
+                    "SELECT 1 FROM archive_registry WHERE producer = ?",
+                    (producer,),
+                ).fetchone()
+                if archived is not None:
+                    raise ValueError("producer is already archived")
+                producer_count = db.execute(
+                    "SELECT COUNT(*) FROM archive_registry"
+                ).fetchone()[0]
+                if producer_count >= _MAX_ARCHIVE_PRODUCERS:
+                    raise ValueError(
+                        f"at most {_MAX_ARCHIVE_PRODUCERS} producers may be "
+                        "archived per database"
+                    )
+                current = self._producer_receipts(db, producer)
+                if current != snapshot:
+                    # The producer wrote again after the first copy. Refuse
+                    # without losing anything: it stays writable and the
+                    # caller may retry against a fresh, empty target.
+                    raise ArchiveChanged(
+                        "producer committed new receipts during archiving"
+                    )
+                db.execute(
+                    "INSERT INTO archive_registry "
+                    "(producer, path, hot_id, archive_id) VALUES (?, ?, ?, ?)",
+                    entry,
+                )
+                prefix = producer + "/"
+                db.execute(
+                    "DELETE FROM receipts WHERE token LIKE ? ESCAPE '!'",
+                    (self._escape_like(prefix) + "%",),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return len(snapshot)
 
     # ---------------------------------------------------------- reservations
 
@@ -295,6 +685,20 @@ class Intake:
                 if prior[:2] != (counter, delta):
                     raise KeyConflict("token already used for another request")
                 return Receipt(prior[2])
+            entry = self._retired_owner(db, token)
+            if entry is not None:
+                # Retired producers can never write into the hot database:
+                # exact retries replay from the cold archive, changed inputs
+                # stay KeyConflict, and an archive that proves the token was
+                # never used reports the producer as retired.
+                cold_prior = self._cold_lookup(entry, token)
+                if cold_prior is None:
+                    raise ProducerRetired(
+                        "producer is retired and the token was never used"
+                    )
+                if cold_prior[:2] != (counter, delta):
+                    raise KeyConflict("token already used for another request")
+                return Receipt(cold_prior[2])
             return self._commit_new(db, token, counter, delta)
 
     def _commit_new(self, db, token, counter, delta, check_reservations=True):
@@ -462,26 +866,63 @@ class Intake:
                     tokens,
                 )
             }
-            # Registered tokens are resolved first: exact inputs replay the
-            # stored receipt, any mismatch rejects the whole batch. Each
-            # marked row is (token, counter, delta, kind) with kind None for
-            # replays and "new" for rows that still have to be applied.
-            marked_lanes = []
-            replay = {}
-            for lane in valid_lanes:
-                marked = []
-                for token, counter, delta in lane:
+            # Tokens absent from the hot database may still belong to a
+            # retired producer: their receipts live in that producer's cold
+            # archive, which is consulted read-only inside this transaction.
+            # One verified connection per touched archive is reused for the
+            # whole batch and closed whether it commits or rejects.
+            cold_cache = {}
+            try:
+                cold_prior = {}
+                for token in tokens:
                     if token in prior:
-                        p_counter, p_delta, p_value = prior[token]
-                        if (p_counter, p_delta) != (counter, delta):
-                            raise KeyConflict(
-                                "token already used for another request"
-                            )
-                        replay[token] = Receipt(p_value)
-                        marked.append((token, counter, delta, None))
-                    else:
-                        marked.append((token, counter, delta, "new"))
-                marked_lanes.append(marked)
+                        continue
+                    entry = self._retired_owner(db, token)
+                    if entry is not None:
+                        cold_prior[token] = self._cold_lookup_cached(
+                            entry, token, cold_cache
+                        )
+                # Registered tokens are resolved first: exact inputs replay the
+                # stored receipt, any mismatch rejects the whole batch. Each
+                # marked row is (token, counter, delta, kind) with kind None for
+                # replays and "new" for rows that still have to be applied.
+                marked_lanes = []
+                replay = {}
+                for lane in valid_lanes:
+                    marked = []
+                    for token, counter, delta in lane:
+                        if token in prior:
+                            p_counter, p_delta, p_value = prior[token]
+                            if (p_counter, p_delta) != (counter, delta):
+                                raise KeyConflict(
+                                    "token already used for another request"
+                                )
+                            replay[token] = Receipt(p_value)
+                            marked.append((token, counter, delta, None))
+                        elif token in cold_prior:
+                            archived = cold_prior[token]
+                            if archived is None:
+                                # A readable archive proving the token was
+                                # never used blocks the whole batch without a
+                                # hot write.
+                                raise ProducerRetired(
+                                    "producer is retired and the token was "
+                                    "never used"
+                                )
+                            p_counter, p_delta, p_value = archived
+                            if (p_counter, p_delta) != (counter, delta):
+                                raise KeyConflict(
+                                    "token already used for another request"
+                                )
+                            replay[token] = Receipt(p_value)
+                            marked.append((token, counter, delta, None))
+                        else:
+                            marked.append((token, counter, delta, "new"))
+                    marked_lanes.append(marked)
+            finally:
+                for held in cold_cache.values():
+                    if not isinstance(held, ArchiveUnavailable):
+                        held.close()
 
             # Seed working values for every counter touched by the batch,
             # plus the persistent bounds each step must stay inside.
@@ -750,6 +1191,25 @@ class Intake:
                 raise KeyConflict(
                     "token already used for another request"
                 )
+            entry = self._retired_owner(db, token)
+            if entry is not None:
+                # A retired producer's token can never start a new slot, even
+                # against a still-pending reservation. Exact retries replay
+                # the original pool from the reservation row and the original
+                # receipt from the cold archive; unknown tokens raise
+                # ProducerRetired once the archive proves they were never used.
+                cold_prior = self._cold_lookup(entry, token)
+                if cold_prior is None:
+                    raise ProducerRetired(
+                        "producer is retired and the token was never used"
+                    )
+                if (
+                    row is not None
+                    and row[0] == "started"
+                    and row[1] == token
+                ):
+                    return row[2], Receipt(cold_prior[2])
+                raise KeyConflict("token already used for another request")
             if row is None or row[0] != "pending":
                 raise UnknownReservation(
                     "no pending reservation with that id for this token"
