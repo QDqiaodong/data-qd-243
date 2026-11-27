@@ -4,6 +4,11 @@ Persistent counter bounds and ordered multi-lane backfill:
     store.set_bounds(counter, low, high)
     store.apply_backfill([[(token, counter, delta), ...], ...])
 
+Interchangeable execution-slot reservations for not-yet-started tasks:
+    rid = store.reserve_slots(["pool-a", "pool-b"])
+    pool, receipt = store.start_reserved(rid, token)
+    store.cancel_reservation(rid)
+
 Optional bounded change feed:
     store.enable_feed(capacity)
     store.subscribe("audit" | "mirror")
@@ -33,6 +38,14 @@ class BoundsExceeded(Exception):
 
 class NoBackfillOrder(Exception):
     """No lane-preserving interleaving keeps every counter in range."""
+
+
+class ReservationBlocked(Exception):
+    """The operation leaves no feasible placement for pending reservations."""
+
+
+class UnknownReservation(Exception):
+    """The token is new but no pending reservation carries that id."""
 
 
 @dataclass(frozen=True)
@@ -81,6 +94,20 @@ class Intake:
                     counter TEXT PRIMARY KEY, low INTEGER NOT NULL,
                     high INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS reservation_meta(
+                    key TEXT PRIMARY KEY, value INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reservations(
+                    id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL CHECK(status IN ('pending', 'started', 'cancelled')),
+                    token TEXT,
+                    pool TEXT
+                );
+                CREATE TABLE IF NOT EXISTS reservation_pools(
+                    reservation_id INTEGER NOT NULL,
+                    pool TEXT NOT NULL,
+                    PRIMARY KEY(reservation_id, pool)
+                ) WITHOUT ROWID;
                 COMMIT;
             """)
 
@@ -143,6 +170,112 @@ class Intake:
         ).fetchone()
         return row  # None means the full signed 64-bit range applies
 
+    # ---------------------------------------------------------- reservations
+
+    def _load_pending_reservations(self, db):
+        """Return ``[(id, [pool, ...]), ...]`` for every pending reservation.
+
+        Only ``pending`` rows still own candidate-pool rows; started and
+        cancelled reservations have become real occupancy or disappeared.
+        """
+        pending = [
+            row[0]
+            for row in db.execute(
+                "SELECT id FROM reservations WHERE status = 'pending' "
+                "ORDER BY id"
+            )
+        ]
+        if not pending:
+            return []
+        placeholders = ",".join("?" for _ in pending)
+        pools = {}
+        for reservation_id, pool in db.execute(
+            f"SELECT reservation_id, pool FROM reservation_pools "
+            f"WHERE reservation_id IN ({placeholders}) ORDER BY pool",
+            pending,
+        ):
+            pools.setdefault(reservation_id, []).append(pool)
+        return [(reservation_id, pools.get(reservation_id, []))
+                for reservation_id in pending]
+
+    def _reservation_placement(
+        self, db, *, value_overrides=None, bound_overrides=None
+    ):
+        """Find a pool assignment for every pending reservation.
+
+        Each pool may absorb at most ``high - current_occupancy`` pending
+        tasks. The search is a capacitated bipartite matching (Kuhn
+        augmenting paths with per-pool free-slot accounting), so it may
+        reassign every not-yet-started task instead of keeping the first
+        arrangement it stumbled on. Returned mapping is
+        ``{reservation_id: pool}``; ``None`` means no feasible placement.
+
+        ``value_overrides`` / ``bound_overrides`` let a caller test the
+        state *as it would be after its own commit* before writing it.
+        """
+        pending = self._load_pending_reservations(db)
+        if not pending:
+            return {}
+        value_overrides = value_overrides or {}
+        bound_overrides = bound_overrides or {}
+
+        free = {}
+        pools = {pool for _id, candidates in pending for pool in candidates}
+        for pool in pools:
+            if pool in bound_overrides:
+                high = bound_overrides[pool][1]
+            else:
+                bound = self._get_bounds(db, pool)
+                if bound is None:
+                    # A reservation pool must have a registered upper bound;
+                    # treat a vanished bound as having no room rather than
+                    # inventing one.
+                    high = None
+                else:
+                    high = bound[1]
+            if high is None:
+                free[pool] = 0
+                continue
+            if pool in value_overrides:
+                current = value_overrides[pool]
+            else:
+                row = db.execute(
+                    "SELECT value FROM counters WHERE name = ?", (pool,)
+                ).fetchone()
+                current = row[0] if row else 0
+            free[pool] = high - current
+
+        candidates = {
+            reservation_id: list(pool_list)
+            for reservation_id, pool_list in pending
+        }
+        assignment = {}
+        assigned = {pool: [] for pool in pools}
+
+        def augment(reservation_id, seen):
+            for pool in candidates[reservation_id]:
+                if pool in seen:
+                    continue
+                seen.add(pool)
+                if free[pool] > 0 or any(
+                    augment(other, seen) for other in assigned[pool]
+                ):
+                    previous = assignment.get(reservation_id)
+                    if previous is not None:
+                        assigned[previous].remove(reservation_id)
+                        free[previous] += 1
+                    if free[pool] > 0:
+                        free[pool] -= 1
+                    assigned[pool].append(reservation_id)
+                    assignment[reservation_id] = pool
+                    return True
+            return False
+
+        for reservation_id, _pool_list in pending:
+            if not augment(reservation_id, set()):
+                return None
+        return assignment
+
     # ------------------------------------------------------------------ write
 
     def apply(self, token, counter, delta):
@@ -164,13 +297,19 @@ class Intake:
                 return Receipt(prior[2])
             return self._commit_new(db, token, counter, delta)
 
-    def _commit_new(self, db, token, counter, delta):
+    def _commit_new(self, db, token, counter, delta, check_reservations=True):
         """Insert one brand-new receipt inside the caller's transaction.
 
         Bounds, overflow, feed capacity and mirror rollover are handled here
         so a single backfill transaction can reuse exactly the same rules as a
         standalone ``apply``. The caller must hold a write transaction and has
         already established that ``token`` is not registered.
+
+        When ``check_reservations`` is true a plain write also has to leave a
+        feasible placement for every pending reservation. Backfills pass
+        ``False`` and run one placement check against the batch's final
+        occupancy instead, since reservations constrain only the committed
+        end state, never uncommitted intermediate values.
         """
         row = db.execute(
             "SELECT value FROM counters WHERE name = ?", (counter,)
@@ -182,6 +321,15 @@ class Intake:
             raise BoundsExceeded(
                 f"counter {counter!r} would leave its bounds"
             )
+
+        if check_reservations:
+            placement = self._reservation_placement(
+                db, value_overrides={counter: value}
+            )
+            if placement is None:
+                raise ReservationBlocked(
+                    "write would leave pending reservations without a pool"
+                )
 
         feed = self._feed_state(db)
         new_seq = None
@@ -275,6 +423,16 @@ class Intake:
                 raise ValueError(
                     "new bounds do not contain the current counter value"
                 )
+            # Narrowing an upper bound may steal room promised to tasks that
+            # have only been reserved, not started. Check the would-be bound
+            # before committing anything.
+            placement = self._reservation_placement(
+                db, bound_overrides={counter: (low, high)}
+            )
+            if placement is None:
+                raise ReservationBlocked(
+                    "new bounds would leave pending reservations without a pool"
+                )
             db.execute(
                 "INSERT INTO bounds VALUES (?, ?, ?) "
                 "ON CONFLICT(counter) DO UPDATE SET "
@@ -344,6 +502,20 @@ class Intake:
                     "inside its bounds"
                 )
 
+            # Reservations constrain only the batch's committed end state,
+            # not the uncommitted intermediate values of the interleaving.
+            final_values = dict(values)
+            for token, counter, delta, kind in order:
+                if kind == "new":
+                    final_values[counter] += delta
+            placement = self._reservation_placement(
+                db, value_overrides=final_values
+            )
+            if placement is None:
+                raise ReservationBlocked(
+                    "backfill would leave pending reservations without a pool"
+                )
+
             new_count = sum(1 for entry in order if entry[3] == "new")
             feed = self._feed_state(db)
             if feed is not None and new_count:
@@ -364,7 +536,9 @@ class Intake:
             results = []
             for token, counter, delta, kind in order:
                 if kind == "new":
-                    receipt = self._commit_new(db, token, counter, delta)
+                    receipt = self._commit_new(
+                        db, token, counter, delta, check_reservations=False
+                    )
                 else:
                     receipt = replay[token]
                 results.append((token, receipt))
@@ -470,6 +644,178 @@ class Intake:
         if search(start, dict(values)):
             return list(path)
         return None
+
+    # ------------------------------------------------------- slot reservation
+
+    @staticmethod
+    def _require_reservation_id(reservation_id):
+        # Booleans are integers in Python but are never valid reservation ids.
+        if type(reservation_id) is not int or reservation_id < 1:
+            raise ValueError("reservation id must be a positive integer")
+
+    def reserve_slots(self, pools):
+        if not isinstance(pools, (list, tuple)) or not (
+            1 <= len(pools) <= 8
+        ):
+            raise ValueError(
+                "pools must be a list or tuple of 1 to 8 counter names"
+            )
+        candidates = []
+        for pool in pools:
+            _identifier(pool)
+            if pool in candidates:
+                raise ValueError("pool names must be distinct")
+            candidates.append(pool)
+
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            for pool in candidates:
+                if self._get_bounds(db, pool) is None:
+                    raise ValueError(
+                        f"pool {pool!r} has no set_bounds upper bound"
+                    )
+            pending_count = db.execute(
+                "SELECT COUNT(*) FROM reservations WHERE status = 'pending'"
+            ).fetchone()[0]
+            if pending_count >= 32:
+                raise ReservationBlocked(
+                    "at most 32 pending reservations may exist at once"
+                )
+
+            row = db.execute(
+                "SELECT value FROM reservation_meta WHERE key = 'next_id'"
+            ).fetchone()
+            reservation_id = (row[0] if row else 1)
+            # The new reservation is part of the set that must still fit:
+            # every pending task needs one feasible slot in its own
+            # candidate pools, free space summed across pools is not enough.
+            db.execute(
+                "INSERT INTO reservations(id, status) VALUES (?, 'pending')",
+                (reservation_id,),
+            )
+            db.executemany(
+                "INSERT INTO reservation_pools(reservation_id, pool) "
+                "VALUES (?, ?)",
+                [(reservation_id, pool) for pool in candidates],
+            )
+            placement = self._reservation_placement(db)
+            if placement is None:
+                raise ReservationBlocked(
+                    "no feasible pool placement for all pending reservations"
+                )
+            if row is None:
+                db.execute(
+                    "INSERT INTO reservation_meta VALUES ('next_id', ?)",
+                    (reservation_id + 1,),
+                )
+            else:
+                db.execute(
+                    "UPDATE reservation_meta SET value = ? WHERE key = "
+                    "'next_id'",
+                    (reservation_id + 1,),
+                )
+            return reservation_id
+
+    def start_reserved(self, reservation_id, token):
+        self._require_reservation_id(reservation_id)
+        _identifier(token)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            # Token provenance is checked first: a token already registered
+            # for any other purpose is a KeyConflict even when the
+            # reservation id is unknown or no longer pending.
+            prior = db.execute(
+                "SELECT counter, delta, value FROM receipts WHERE token = ?",
+                (token,),
+            ).fetchone()
+            row = db.execute(
+                "SELECT status, token, pool FROM reservations "
+                "WHERE id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if prior is not None:
+                if (
+                    row is not None
+                    and row[0] == "started"
+                    and row[1] == token
+                ):
+                    # Exact retry of this reservation's own start: hand back
+                    # the original pool and the original receipt, reusing the
+                    # normal receipt retention, with no new counter change.
+                    return row[2], Receipt(prior[2])
+                raise KeyConflict(
+                    "token already used for another request"
+                )
+            if row is None or row[0] != "pending":
+                raise UnknownReservation(
+                    "no pending reservation with that id for this token"
+                )
+
+            candidates = [
+                item[0]
+                for item in db.execute(
+                    "SELECT pool FROM reservation_pools "
+                    "WHERE reservation_id = ? ORDER BY pool",
+                    (reservation_id,),
+                )
+            ]
+            # Choose any candidate pool that still leaves every *other*
+            # pending reservation a feasible placement. A started task is
+            # real occupancy and can never be moved again.
+            placement = self._reservation_placement(db)
+            if placement is None:
+                raise ReservationBlocked(
+                    "pending reservations lost their feasible placement"
+                )
+            pool = placement[reservation_id]
+            if pool not in candidates:
+                raise ReservationBlocked(
+                    "no candidate pool can host this reservation"
+                )
+
+            # The real start goes through the ordinary single-write counting
+            # semantics, feed accounting included. Any failure here rolls the
+            # whole transaction back: the reservation stays pending, the
+            # token stays unused and no partial counter change remains.
+            receipt = self._commit_new(
+                db, token, pool, 1, check_reservations=False
+            )
+            db.execute(
+                "UPDATE reservations SET status = 'started', token = ?, "
+                "pool = ? WHERE id = ?",
+                (token, pool, reservation_id),
+            )
+            db.execute(
+                "DELETE FROM reservation_pools WHERE reservation_id = ?",
+                (reservation_id,),
+            )
+            return pool, receipt
+
+    def cancel_reservation(self, reservation_id):
+        self._require_reservation_id(reservation_id)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            row = db.execute(
+                "SELECT status FROM reservations WHERE id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None or row[0] != "pending":
+                return False
+            db.execute(
+                "UPDATE reservations SET status = 'cancelled' WHERE id = ?",
+                (reservation_id,),
+            )
+            db.execute(
+                "DELETE FROM reservation_pools WHERE reservation_id = ?",
+                (reservation_id,),
+            )
+            return True
 
     def value(self, counter):
         _identifier(counter)
