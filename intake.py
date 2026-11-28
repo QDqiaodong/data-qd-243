@@ -16,6 +16,12 @@ Retired tokens then replay from the cold archive (KeyConflict on changed
 inputs, ProducerRetired for never-used tokens, ArchiveUnavailable when the
 archive itself cannot be read).
 
+Overlapping metering groups (a counter reachable along several paths is
+counted once), with optional per-group ceilings enforced at commit time:
+    store.replace_scopes({"fleet": [("scope", "left"), ("counter", "x")]},
+                         {"fleet": 5})
+    store.scope_value("fleet")
+
 Optional bounded change feed:
     store.enable_feed(capacity)
     store.subscribe("audit" | "mirror")
@@ -75,6 +81,11 @@ class ArchiveChanged(Exception):
     retry against a fresh target."""
 
 
+class ScopeLimitExceeded(Exception):
+    """A committed write (or a new scope layout) would push a metered group
+    over its ceiling."""
+
+
 @dataclass(frozen=True)
 class Receipt:
     value: int
@@ -104,6 +115,11 @@ _SUB_COLUMNS = (
 _MAX_ARCHIVE_PRODUCERS = 16
 _MAX_ARCHIVE_ROWS = 4096
 _MAX_PRODUCER_NAME = 32
+
+# Scope (metering group) limits; see Intake.replace_scopes.
+_MAX_SCOPES = 1024
+_MAX_SCOPE_MEMBERS = 8192
+_MAX_SCOPE_CEILINGS = 8
 
 
 class Intake:
@@ -148,6 +164,21 @@ class Intake:
                     path TEXT NOT NULL,
                     hot_id TEXT NOT NULL,
                     archive_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scope_meta(
+                    key TEXT PRIMARY KEY, value INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scope_defs(name TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS scope_members(
+                    scope TEXT NOT NULL, kind TEXT NOT NULL,
+                    member TEXT NOT NULL,
+                    PRIMARY KEY(scope, kind, member)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS scope_ceilings(
+                    scope TEXT PRIMARY KEY, ceiling INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scope_totals(
+                    scope TEXT PRIMARY KEY, total TEXT NOT NULL
                 );
                 COMMIT;
             """)
@@ -210,6 +241,378 @@ class Intake:
             "SELECT low, high FROM bounds WHERE counter = ?", (counter,)
         ).fetchone()
         return row  # None means the full signed 64-bit range applies
+
+    # ------------------------------------------------------------- scopes
+    #
+    # A scope is a named metering group. Its direct members are either
+    # ("counter", name) or ("scope", other_scope); the transitive closure is
+    # never materialised, so a counter reachable through many overlapping
+    # paths is still one distinct counter. Only the handful of scopes with a
+    # ceiling keep a maintained exact sum; every other scope is summed on
+    # demand by walking its direct edges and deduplicating reachable counters.
+    #
+    # ``scope_meta.version`` changes on every committed configuration. An
+    # Intake instance caches the edge topology for one version at a time and
+    # re-reads it (a bounded number of rows) the first time it sees a new
+    # version inside a write transaction. A write never walks the whole group:
+    # it follows reverse edges from one counter to the (at most 8) metered
+    # ancestors, then adjusts each ancestor's stored exact total by delta.
+
+    def _scope_version(self, db):
+        row = db.execute(
+            "SELECT value FROM scope_meta WHERE key = 'version'"
+        ).fetchone()
+        return row[0] if row else 0
+
+    def _scope_ceilings(self, db):
+        return {
+            scope: ceiling
+            for scope, ceiling in db.execute(
+                "SELECT scope, ceiling FROM scope_ceilings"
+            )
+        }
+
+    def _scope_graph(self, db):
+        """Return ``(forward, reverse)`` direct-member maps.
+
+        ``forward[scope]`` is the list of ``(kind, name)`` direct members and
+        ``reverse[member]`` maps a ``(kind, name)`` to the scopes directly
+        containing it. Only direct edges are stored.
+        """
+        forward = {}
+        reverse = {}
+        for scope, kind, member in db.execute(
+            "SELECT scope, kind, member FROM scope_members"
+        ):
+            forward.setdefault(scope, []).append((kind, member))
+            reverse.setdefault((kind, member), []).append(scope)
+        return forward, reverse
+
+    def _cached_graph(self, db):
+        version = self._scope_version(db)
+        cached = getattr(self, "_scope_cache", None)
+        if cached is not None and cached[0] == version:
+            return cached[1], cached[2]
+        forward, reverse = self._scope_graph(db)
+        self._scope_cache = (version, forward, reverse)
+        return forward, reverse
+
+    @staticmethod
+    def _reachable_counters(edge_map, scope):
+        """Every distinct counter reachable from ``scope``.
+
+        ``edge_map`` maps a scope to its direct ``(kind, name)`` members. The
+        traversal visits each scope at most once, so a counter reachable along
+        several overlapping paths is only collected once. A cyclic layout can
+        never be committed, so no cycle guard beyond ``seen`` is needed.
+        """
+        counters = set()
+        seen = set()
+        stack = [scope]
+        while stack:
+            current = stack.pop()
+            for kind, member in edge_map.get(current, ()):
+                if kind == "counter":
+                    counters.add(member)
+                elif member not in seen:
+                    seen.add(member)
+                    stack.append(member)
+        return counters
+
+    def _reachable_scopes(self, reverse, start):
+        """All scopes transitively containing a member location ``start``."""
+        ancestors = set()
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            for scope in reverse.get(node, ()):
+                if scope not in ancestors:
+                    ancestors.add(scope)
+                    stack.append(("scope", scope))
+        return ancestors
+
+    def _scope_totals(self, db, scopes):
+        """Exact sums for ``scopes`` from the committed counter table.
+
+        Uses Python integers so groups never overflow or truncate at 64 bits.
+        """
+        forward, _reverse = self._cached_graph(db)
+        values = {}
+        totals = {}
+        for scope in scopes:
+            reachable = self._reachable_counters(forward, scope)
+            total = 0
+            for counter in reachable:
+                if counter not in values:
+                    row = db.execute(
+                        "SELECT value FROM counters WHERE name = ?",
+                        (counter,),
+                    ).fetchone()
+                    values[counter] = row[0] if row else 0
+                total += values[counter]
+            totals[scope] = total
+        return totals
+
+    def _validate_scopes(self, scopes, ceilings):
+        if not isinstance(scopes, dict):
+            raise ValueError("scopes must be a dict")
+        if not isinstance(ceilings, dict):
+            raise ValueError("ceilings must be a dict")
+        if len(scopes) > _MAX_SCOPES:
+            raise ValueError("at most 1024 scopes may be configured")
+        memberships = 0
+        parsed = {}
+        for scope, members in scopes.items():
+            _identifier(scope)
+            if not isinstance(members, (list, tuple)):
+                raise ValueError("scope members must be a list or tuple")
+            seen = set()
+            edges = []
+            for member in members:
+                if not isinstance(member, (list, tuple)) or len(member) != 2:
+                    raise ValueError(
+                        "scope members must be ('counter'|'scope', name)"
+                    )
+                kind, name = member
+                if kind not in ("counter", "scope"):
+                    raise ValueError("unknown scope member kind")
+                _identifier(name)
+                if (kind, name) in seen:
+                    raise ValueError("duplicate member within one scope")
+                seen.add((kind, name))
+                edges.append((kind, name))
+            memberships += len(edges)
+            parsed[scope] = edges
+        if memberships > _MAX_SCOPE_MEMBERS:
+            raise ValueError("at most 8192 direct memberships may be configured")
+        if len(ceilings) > _MAX_SCOPE_CEILINGS:
+            raise ValueError("at most 8 scopes may have a ceiling")
+        parsed_ceilings = {}
+        for scope, ceiling in ceilings.items():
+            _identifier(scope)
+            if scope not in parsed:
+                raise ValueError("ceiling refers to an unknown scope")
+            _int64(ceiling)
+            parsed_ceilings[scope] = ceiling
+        # Every referenced scope must exist, and the scope graph must be acyclic.
+        refs = {scope: [] for scope in parsed}
+        for scope, edges in parsed.items():
+            for kind, name in edges:
+                if kind == "scope":
+                    if name not in parsed:
+                        raise ValueError(
+                            "scope member refers to an unknown scope"
+                        )
+                    refs[scope].append(name)
+        # Iterative Kahn's algorithm: a leftover node means a cycle. This
+        # avoids Python recursion limits on deep (up to 1,024) chains.
+        indegree = {scope: 0 for scope in parsed}
+        for scope, children in refs.items():
+            for child in children:
+                indegree[child] += 1
+        ready = [scope for scope, degree in indegree.items() if degree == 0]
+        visited = 0
+        while ready:
+            scope = ready.pop()
+            visited += 1
+            for child in refs[scope]:
+                indegree[child] -= 1
+                if indegree[child] == 0:
+                    ready.append(child)
+        if visited != len(parsed):
+            raise ValueError("scope references form a cycle")
+        return parsed, parsed_ceilings
+
+    def replace_scopes(self, scopes, ceilings):
+        """Replace the complete scope configuration in one transaction.
+
+        ``scopes`` maps a scope name to a list/tuple of ``("counter", name)``
+        or ``("scope", name)`` members; ``ceilings`` maps only metered scopes
+        to a signed 64-bit ceiling. Returns ``None``. An invalid request raises
+        ``ValueError`` and leaves the previous configuration untouched. If the
+        new layout would put a metered scope over its ceiling, raises
+        ``ScopeLimitExceeded`` and switches neither that scope nor any other.
+        """
+        parsed, parsed_ceilings = self._validate_scopes(scopes, ceilings)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            # Totals are taken against the committed counters (the same
+            # snapshot this transaction reads) while the edges are being
+            # replaced, so query and write observe one committed state.
+            totals = self._totals_under(parsed, parsed_ceilings, db)
+            if any(
+                totals[scope] > ceiling
+                for scope, ceiling in parsed_ceilings.items()
+            ):
+                raise ScopeLimitExceeded(
+                    "new scope layout is already over a ceiling"
+                )
+            # Totals are stored as arbitrary-precision decimal text so group
+            # sums never overflow or truncate at 64 bits.
+            db.execute("DELETE FROM scope_members")
+            db.execute("DELETE FROM scope_ceilings")
+            db.execute("DELETE FROM scope_defs")
+            db.execute("DELETE FROM scope_totals")
+            db.executemany(
+                "INSERT INTO scope_defs(name) VALUES (?)",
+                [(scope,) for scope in parsed],
+            )
+            db.executemany(
+                "INSERT INTO scope_members(scope, kind, member) "
+                "VALUES (?, ?, ?)",
+                [
+                    (scope, kind, name)
+                    for scope, edges in parsed.items()
+                    for kind, name in edges
+                ],
+            )
+            db.executemany(
+                "INSERT INTO scope_ceilings(scope, ceiling) VALUES (?, ?)",
+                sorted(parsed_ceilings.items()),
+            )
+            db.executemany(
+                "INSERT INTO scope_totals(scope, total) VALUES (?, ?)",
+                sorted((scope, str(total)) for scope, total in totals.items()),
+            )
+            row = db.execute(
+                "SELECT value FROM scope_meta WHERE key = 'version'"
+            ).fetchone()
+            version = (row[0] if row else 0) + 1
+            db.execute(
+                "INSERT INTO scope_meta VALUES ('version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (version,),
+            )
+
+    def _totals_under(self, parsed, metered, db):
+        """Exact totals for ``metered`` scopes under a proposed layout."""
+        values = {}
+        totals = {}
+        for scope in metered:
+            total = 0
+            for counter in self._reachable_counters(parsed, scope):
+                if counter not in values:
+                    row = db.execute(
+                        "SELECT value FROM counters WHERE name = ?",
+                        (counter,),
+                    ).fetchone()
+                    values[counter] = row[0] if row else 0
+                total += values[counter]
+            totals[scope] = total
+        return totals
+
+    def scope_value(self, name):
+        """Sum every distinct counter reachable from ``name`` exactly once.
+
+        Missing counters count as zero, an empty scope is 0, and an unknown
+        scope raises ``ValueError``. Metered or not, any configured scope can
+        be read. Exact Python integers, no 64-bit overflow.
+        """
+        _identifier(name)
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            try:
+                known = db.execute(
+                    "SELECT 1 FROM scope_defs WHERE name = ?", (name,)
+                ).fetchone()
+                if known is None:
+                    raise ValueError(f"unknown scope {name!r}")
+                row = db.execute(
+                    "SELECT total FROM scope_totals WHERE scope = ?", (name,)
+                ).fetchone()
+                if row is not None:
+                    return int(row[0])
+                totals = self._scope_totals(db, [name])
+                return totals[name]
+            finally:
+                db.execute("COMMIT")
+
+    def _scope_limits(self, db, counter, delta):
+        """Metered scopes this single counter change would push over their
+        ceiling. Only metered ancestors of the counter are examined, and their
+        stored totals are adjusted, so no large group is rescanned."""
+        ceilings = self._scope_ceilings(db)
+        if not ceilings:
+            return []
+        _forward, reverse = self._cached_graph(db)
+        ancestors = self._reachable_scopes(reverse, ("counter", counter))
+        candidates = sorted(
+            scope for scope in ancestors if scope in ceilings
+        )
+        if not candidates:
+            return []
+        exceeded = []
+        for scope in candidates:
+            row = db.execute(
+                "SELECT total FROM scope_totals WHERE scope = ?", (scope,)
+            ).fetchone()
+            total = int(row[0]) if row is not None else 0
+            if total + delta > ceilings[scope]:
+                exceeded.append(scope)
+        return exceeded
+
+    def _check_scope_limits(self, db, counter, delta):
+        exceeded = self._scope_limits(db, counter, delta)
+        if exceeded:
+            raise ScopeLimitExceeded(
+                f"scope {exceeded[0]!r} would exceed its ceiling"
+            )
+
+    def _check_batch_scope_limits(self, db, deltas):
+        """Check the committed end state of a multi-counter batch.
+
+        ``deltas`` maps each touched counter to its total committed change.
+        Only metered ancestors are examined, using their stored totals, so a
+        large overlapping layout is never rescanned.
+        """
+        ceilings = self._scope_ceilings(db)
+        if not ceilings:
+            return
+        _forward, reverse = self._cached_graph(db)
+        net = {}
+        for counter, delta in deltas.items():
+            if not delta:
+                continue
+            for scope in self._reachable_scopes(
+                reverse, ("counter", counter)
+            ):
+                if scope in ceilings:
+                    net[scope] = net.get(scope, 0) + delta
+        for scope in sorted(net):
+            row = db.execute(
+                "SELECT total FROM scope_totals WHERE scope = ?", (scope,)
+            ).fetchone()
+            total = int(row[0]) if row is not None else 0
+            if total + net[scope] > ceilings[scope]:
+                raise ScopeLimitExceeded(
+                    f"scope {scope!r} would exceed its ceiling"
+                )
+
+    def _update_scope_totals(self, db, counter, delta):
+        """Add ``delta`` to every metered scope that reaches ``counter``."""
+        if not delta:
+            return
+        metered = self._scope_ceilings(db)
+        if not metered:
+            return
+        _forward, reverse = self._cached_graph(db)
+        ancestors = self._reachable_scopes(reverse, ("counter", counter))
+        for scope in sorted(ancestors & metered.keys()):
+            row = db.execute(
+                "SELECT total FROM scope_totals WHERE scope = ?", (scope,)
+            ).fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT INTO scope_totals VALUES (?, ?)",
+                    (scope, str(delta)),
+                )
+            else:
+                db.execute(
+                    "UPDATE scope_totals SET total = ? WHERE scope = ?",
+                    (str(int(row[0]) + delta), scope),
+                )
 
     # ------------------------------------------------------------ archives
 
@@ -701,7 +1104,10 @@ class Intake:
                 return Receipt(cold_prior[2])
             return self._commit_new(db, token, counter, delta)
 
-    def _commit_new(self, db, token, counter, delta, check_reservations=True):
+    def _commit_new(
+        self, db, token, counter, delta, check_reservations=True,
+        check_scopes=True,
+    ):
         """Insert one brand-new receipt inside the caller's transaction.
 
         Bounds, overflow, feed capacity and mirror rollover are handled here
@@ -734,6 +1140,10 @@ class Intake:
                 raise ReservationBlocked(
                     "write would leave pending reservations without a pool"
                 )
+        # Group ceilings bind every genuinely committed counter change: a
+        # plain write, a backfill step and a reservation start all pass here.
+        if check_scopes:
+            self._check_scope_limits(db, counter, delta)
 
         feed = self._feed_state(db)
         new_seq = None
@@ -778,6 +1188,7 @@ class Intake:
             "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             (counter, value),
         )
+        self._update_scope_totals(db, counter, delta)
         db.execute(
             "INSERT INTO receipts VALUES (?, ?, ?, ?)",
             (token, counter, delta, value),
@@ -956,6 +1367,15 @@ class Intake:
                 raise ReservationBlocked(
                     "backfill would leave pending reservations without a pool"
                 )
+            # Group ceilings apply to the committed end state only: the
+            # uncommitted intermediate values of the chosen interleaving are
+            # never constrained by them. Per-step bounds were already enforced
+            # while choosing the order above.
+            self._check_batch_scope_limits(
+                db,
+                {counter: final_values[counter] - values[counter]
+                 for counter in counters},
+            )
 
             new_count = sum(1 for entry in order if entry[3] == "new")
             feed = self._feed_state(db)
@@ -978,7 +1398,8 @@ class Intake:
             for token, counter, delta, kind in order:
                 if kind == "new":
                     receipt = self._commit_new(
-                        db, token, counter, delta, check_reservations=False
+                        db, token, counter, delta, check_reservations=False,
+                        check_scopes=False,
                     )
                 else:
                     receipt = replay[token]
