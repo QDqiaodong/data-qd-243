@@ -360,3 +360,81 @@ moved = store.archive_receipts(
 - 旧数据库文件可直接打开，归档相关表自动建立；未使用归档能力时，旧接口与旧文件布局
   保持不变。
 
+## 回绕寄存器计量 `register_meter` / `record_meter_samples` / `meter_usage` / `settle_meter`
+
+硬件寄存器上报的是累计读数，会在模数处归零回绕，样本还可能迟到，因此不能把两个端点的
+读数差直接当成增量。采集端先把原始样本存进同一个 SQLite 库，结算端只把能确定的区间
+一次记入现有计数器；已经结算的区间永远不会被迟到样本改写。
+
+### 最小可运行例子：先存后补，按可证明的区间入账
+
+```python
+from intake import Intake, MeterGap, MeterSealed, BoundsExceeded
+
+store = Intake("meters.sqlite")
+store.apply("seed", "pulses", 7)
+# 模数 100、允许的最大采样间隔 3 个时标；第一条 (0, 90) 是结算基准，不计数。
+store.register_meter("dev", "pulses", 100, 3, 0, 90)
+
+# 样本无需有序，缺口先留着，接收阶段不动账本。
+store.record_meter_samples("dev", [(9, 20), (6, 10), (2, 5)])
+try:
+    store.settle_meter("dev", 6, "seg-1")
+except MeterGap:
+    # 时标 2 到 6 距离 4，超过最大间隔 3：这一段真实脉冲数无法还原。
+    store.record_meter_samples("dev", [(4, 95)])  # 补齐缺口后再试
+
+print(store.meter_usage("dev", 6))                 # 120，预览不改计数
+print(store.settle_meter("dev", 6, "seg-1").value)  # 127 = 7 + 120
+```
+
+预览口径是把区间内全部样本（含基准端和 `through` 端）按时标排序后的**每一对相邻样本**
+分别计算 `(后读数 − 前读数) % 模数` 再求和，并逐对检查时标距离；任何一对的距离大于该
+设备的 `max_gap` 就抛 `MeterGap`，绝不只对全段首尾取一次模，也不跨着缺口猜增量。
+
+### 遇到缺口（`MeterGap`）时怎么办
+
+- 缺口只影响包含它的区间。`meter_usage` / `settle_meter` 报 `MeterGap` 时不会写入任何
+  计数、不移动基准、不消耗 token、也不删除已接收的点。
+- 把缺口内缺失的样本补进同一台设备后，用**同一个 token** 重试原结算即可；样本按主键
+  去重，同一时标同一读数的重复上报原样接受且不重复占容量。
+- 只想先确认缺口之前的用量时，可以预览或结算到缺口前的最后一个已接收时标。
+
+### 遇到已封闭时标（`MeterSealed`）时怎么办
+
+- 每台设备持有一个结算基准（登记时的 `(tick, reading)`，每次成功结算后推进到
+  `through`）。`record_meter_samples` 只接收严格晚于基准时标的点；时标不晚于基准时
+  抛 `MeterSealed`，整批不落库。
+- `meter_usage` 的 `through` 不晚于基准同样抛 `MeterSealed`。迟到样本无法改写已经
+  结算的区间，只能作为新一段（基准之后）的数据参与后续结算。
+- 唯一的例外是**最近一次成功结算的精确重试**：同一 token、同一 `through` 即使时标
+  已经封闭，也原样返回当时的 `Receipt`，这条判断优先于封闭检查。
+
+### 入账失败时怎么处理
+
+- 结算就是往登记的计数器做一笔既有规则下的新写入：沿用原有 64 位范围、`set_bounds`
+  边界、执行槽预留、组额度和启用时的变更交付规则，用量为零也照常产生一笔回执。
+- 因缺口（`MeterGap`）、计数约束（`BoundsExceeded`、`ReservationBlocked`、
+  `ScopeLimitExceeded`、`FeedFull`）或数据库写入错误失败时，token 不被消耗、基准不
+  推进、已接收的点不丢失；放宽边界或下游 `ack` 腾位后用原 token 重试即可。
+- token 使用全库回执命名空间：1 至 96 个 ASCII 字母、数字、下划线或连字符。最近一次
+  成功结算的 token 配合相同 `through` 是幂等重试；其他任何已用 token（包括本设备更早
+  结算的 token、或普通 `apply` 已占用的 token）再提交都抛 `KeyConflict`。已入账的普通
+  回执仍可经 `apply` 按原计数器和增量重试，不会重走结算逻辑。
+
+### 输入边界、容量与持久化
+
+- 每库最多 16 台设备，重名或超上限抛 `ValueError`；不同设备可以入账到同一计数器。
+  模数取 2 至 2³¹−1，最大间隔取 1 至 1,024，时标取 0 至 2³¹−1，读数取 0 至模数−1；
+  全部必须是整数，布尔值不接受。登记不改变任何计数。
+- `record_meter_samples` 接收 1 至 256 个 `(tick, reading)` 二元组（列表或元组均可），
+  批内时标不重复、不要求有序，返回实际新增点数；未知设备、非法输入抛 `ValueError`，
+  已有时标改读数抛 `MeterSampleConflict`，待结算点达到 8,192 个（不计基准）抛
+  `MeterBufferFull`。任一行不接受则整批不改变样本。
+- 写入、结算段归属和基准推进在同一个写事务里提交，多个连接交错不会重复入账或丢样本。
+  设备登记、待结算点、基准和最近一次结算重试信息都在同一个 SQLite 文件中，重开进程后
+  照常有效；旧文件可直接打开，计量相关表自动建立，未登记设备的旧用法不变。
+- 待结算样本按固定 64 时标块维护汇总，预览和结算只扫描区间两端的原始点、中间各块走
+  汇总，因此重启后的全新进程在 8,192 点规模下完成一次预览或补点加预览，所需的 SQLite
+  虚拟机指令也远低于本地查询预算，不依赖预热或常驻进程。
+

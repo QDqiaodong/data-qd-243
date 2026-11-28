@@ -22,6 +22,14 @@ counted once), with optional per-group ceilings enforced at commit time:
                          {"fleet": 5})
     store.scope_value("fleet")
 
+Wrapping hardware-register meters: buffer raw samples first, then settle only
+provably complete intervals into an existing counter:
+    store.register_meter("dev", "pulses", modulus=100, max_gap=3,
+                         tick=0, reading=90)
+    store.record_meter_samples("dev", [(2, 5), (4, 95), (6, 10)])
+    store.meter_usage("dev", 6)          # pairwise modular usage preview
+    store.settle_meter("dev", 6, "seg-1")  # one counted write + baseline move
+
 Optional bounded change feed:
     store.enable_feed(capacity)
     store.subscribe("audit" | "mirror")
@@ -86,6 +94,24 @@ class ScopeLimitExceeded(Exception):
     over its ceiling."""
 
 
+class MeterSealed(Exception):
+    """A tick at or before the device's settlement baseline can no longer be
+    written or previewed."""
+
+
+class MeterSampleConflict(Exception):
+    """A received tick already carries a different reading."""
+
+
+class MeterBufferFull(Exception):
+    """The device already holds the maximum number of unsettled samples."""
+
+
+class MeterGap(Exception):
+    """Two adjacent samples are more than the device's max_gap ticks apart, so
+    the pulse count between them cannot be reconstructed."""
+
+
 @dataclass(frozen=True)
 class Receipt:
     value: int
@@ -120,6 +146,21 @@ _MAX_PRODUCER_NAME = 32
 _MAX_SCOPES = 1024
 _MAX_SCOPE_MEMBERS = 8192
 _MAX_SCOPE_CEILINGS = 8
+
+# Register-meter limits; see Intake.register_meter.
+_MAX_METERS = 16
+_MAX_METER_SAMPLES = 8192
+_MAX_METER_BATCH = 256
+_MIN_MODULUS = 2
+_MAX_MODULUS = (1 << 31) - 1
+_MAX_METER_GAP = 1024
+_MAX_TICK = (1 << 31) - 1
+# Settled samples are grouped into fixed-size blocks, each carrying a small
+# running summary so preview/settle never scan the whole unsettled range.
+_METER_BLOCK_SIZE = 64
+_METER_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
 
 
 class Intake:
@@ -180,8 +221,55 @@ class Intake:
                 CREATE TABLE IF NOT EXISTS scope_totals(
                     scope TEXT PRIMARY KEY, total TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS meters(
+                    name TEXT PRIMARY KEY,
+                    counter TEXT NOT NULL,
+                    modulus INTEGER NOT NULL,
+                    max_gap INTEGER NOT NULL,
+                    base_tick INTEGER NOT NULL,
+                    base_reading INTEGER NOT NULL,
+                    last_token TEXT,
+                    last_tick INTEGER,
+                    last_value INTEGER,
+                    buffered INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS meter_samples(
+                    device TEXT NOT NULL,
+                    tick INTEGER NOT NULL,
+                    reading INTEGER NOT NULL,
+                    PRIMARY KEY(device, tick)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS meter_blocks(
+                    device TEXT NOT NULL,
+                    block INTEGER NOT NULL,
+                    first_tick INTEGER NOT NULL,
+                    last_tick INTEGER NOT NULL,
+                    first_reading INTEGER NOT NULL,
+                    last_reading INTEGER NOT NULL,
+                    delta_sum INTEGER NOT NULL,
+                    gaps INTEGER NOT NULL,
+                    PRIMARY KEY(device, block)
+                ) WITHOUT ROWID;
                 COMMIT;
             """)
+            # Files written by an earlier build can already hold a meters
+            # table without the maintained buffer count. Add the column once
+            # and backfill it from the raw samples, so later work never has to
+            # count the whole buffer.
+            columns = {
+                row[1]
+                for row in db.execute("PRAGMA table_info(meters)")
+            }
+            if columns and "buffered" not in columns:
+                db.execute(
+                    "ALTER TABLE meters ADD COLUMN buffered INTEGER NOT NULL "
+                    "DEFAULT 0"
+                )
+                db.execute(
+                    "UPDATE meters SET buffered = ("
+                    "SELECT COUNT(*) FROM meter_samples "
+                    "WHERE meter_samples.device = meters.name)"
+                )
 
     def _connect(self):
         return sqlite3.connect(self._path, timeout=5, isolation_level=None)
@@ -1705,6 +1793,424 @@ class Intake:
                 "SELECT value FROM counters WHERE name = ?", (counter,)
             ).fetchone()
         return row[0] if row else 0
+
+    # ------------------------------------------------------------ meters
+
+    @staticmethod
+    def _meter_int(value, *, minimum, maximum, name):
+        if type(value) is not int or not (minimum <= value <= maximum):
+            raise ValueError(
+                f"{name} must be an integer in {minimum}..{maximum}"
+            )
+
+    @staticmethod
+    def _validate_meter_token(token):
+        # Meter tokens share the database-wide receipt namespace but follow a
+        # narrower spelling: 1..96 ASCII letters, digits, underscores or
+        # hyphens, never a producer archive prefix.
+        if (
+            type(token) is not str
+            or not 1 <= len(token) <= 96
+            or any(ch not in _METER_TOKEN_CHARS for ch in token)
+        ):
+            raise ValueError(
+                "meter token must be 1..96 ASCII letters, digits, '_' or '-'"
+            )
+
+    def _get_meter(self, db, name):
+        row = db.execute(
+            "SELECT name, counter, modulus, max_gap, base_tick, base_reading, "
+            "last_token, last_tick, last_value, buffered "
+            "FROM meters WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown meter {name!r}")
+        return row
+
+    def _recompute_block(self, db, device, block, modulus, max_gap):
+        """Rebuild one block summary from its raw samples.
+
+        A block stores only its own internal facts (first/last sample, the sum
+        of internal pair deltas and internal gaps), so inserting or deleting a
+        sample invalidates exactly one block and never rewrites later blocks.
+        Edges crossing block boundaries are evaluated while stitching blocks.
+        """
+        lo = block * _METER_BLOCK_SIZE
+        hi = lo + _METER_BLOCK_SIZE
+        raw = db.execute(
+            "SELECT tick, reading FROM meter_samples "
+            "WHERE device = ? AND tick >= ? AND tick < ? ORDER BY tick",
+            (device, lo, hi),
+        ).fetchall()
+        if not raw:
+            db.execute(
+                "DELETE FROM meter_blocks WHERE device = ? AND block = ?",
+                (device, block),
+            )
+            return
+        delta_sum = 0
+        gaps = 0
+        for (tick_a, read_a), (tick_b, read_b) in zip(raw, raw[1:]):
+            if tick_b - tick_a > max_gap:
+                gaps += 1
+            delta_sum += (read_b - read_a) % modulus
+        db.execute(
+            "INSERT INTO meter_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(device, block) DO UPDATE SET "
+            "first_tick = excluded.first_tick, "
+            "last_tick = excluded.last_tick, "
+            "first_reading = excluded.first_reading, "
+            "last_reading = excluded.last_reading, "
+            "delta_sum = excluded.delta_sum, gaps = excluded.gaps",
+            (
+                device, block, raw[0][0], raw[-1][0],
+                raw[0][1], raw[-1][1], delta_sum, gaps,
+            ),
+        )
+
+    def _meter_window(
+        self, db, device, base_tick, base_reading, through, modulus, max_gap
+    ):
+        """Return ``(usage, gap_count)`` for every sample in
+        ``(base_tick, through]`` against the baseline reading.
+
+        Samples are ordered by tick; each adjacent pair contributes
+        ``(later - earlier) % modulus`` and counts a gap when the pair is more
+        than ``max_gap`` ticks apart. Partial blocks at both ends are read as
+        raw rows; whole blocks in between contribute their stored summaries
+        plus one boundary edge each, so the cost never grows with history
+        outside the queried range.
+        """
+        size = _METER_BLOCK_SIZE
+        usage = 0
+        gaps = 0
+        prev_tick, prev_reading = base_tick, base_reading
+
+        def eat(raw_rows):
+            nonlocal usage, gaps, prev_tick, prev_reading
+            for tick, reading in raw_rows:
+                if tick - prev_tick > max_gap:
+                    gaps += 1
+                usage += (reading - prev_reading) % modulus
+                prev_tick, prev_reading = tick, reading
+
+        base_block = base_tick // size
+        through_block = through // size
+        if base_block == through_block:
+            eat(db.execute(
+                "SELECT tick, reading FROM meter_samples "
+                "WHERE device = ? AND tick > ? AND tick <= ? ORDER BY tick",
+                (device, base_tick, through),
+            ).fetchall())
+            return usage, gaps
+
+        # Tail of the block holding the baseline sample.
+        eat(db.execute(
+            "SELECT tick, reading FROM meter_samples "
+            "WHERE device = ? AND tick > ? AND tick < ? ORDER BY tick",
+            (device, base_tick, (base_block + 1) * size),
+        ).fetchall())
+        # Whole blocks strictly between the two endpoint blocks.
+        blocks = db.execute(
+            "SELECT first_tick, last_tick, first_reading, last_reading, "
+            "delta_sum, gaps FROM meter_blocks "
+            "WHERE device = ? AND block > ? AND block < ? ORDER BY block",
+            (device, base_block, through_block),
+        ).fetchall()
+        for first_tick, last_tick, first_reading, last_reading, delta_sum, \
+                block_gaps in blocks:
+            # The edge from the previous block's last sample into this block's
+            # first sample is not part of either block's internal summary.
+            if first_tick - prev_tick > max_gap:
+                gaps += 1
+            usage += (first_reading - prev_reading) % modulus
+            usage += delta_sum
+            gaps += block_gaps
+            prev_tick, prev_reading = last_tick, last_reading
+        # Head of the block holding ``through``, starting from its first sample.
+        eat(db.execute(
+            "SELECT tick, reading FROM meter_samples "
+            "WHERE device = ? AND tick >= ? AND tick <= ? ORDER BY tick",
+            (device, through_block * size, through),
+        ).fetchall())
+        return usage, gaps
+
+    def register_meter(self, name, counter, modulus, max_gap, tick, reading):
+        """Register a wrapping hardware register as a named settlement meter.
+
+        The first ``(tick, reading)`` pair becomes the settlement baseline;
+        registering never changes any counter. Returns ``None``.
+        """
+        _identifier(name)
+        _identifier(counter)
+        self._meter_int(
+            modulus, minimum=_MIN_MODULUS, maximum=_MAX_MODULUS, name="modulus"
+        )
+        self._meter_int(
+            max_gap, minimum=1, maximum=_MAX_METER_GAP, name="max_gap"
+        )
+        self._meter_int(tick, minimum=0, maximum=_MAX_TICK, name="tick")
+        self._meter_int(
+            reading, minimum=0, maximum=modulus - 1, name="reading"
+        )
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            count = db.execute(
+                "SELECT COUNT(*) FROM meters"
+            ).fetchone()[0]
+            if count >= _MAX_METERS:
+                raise ValueError(
+                    f"at most {_MAX_METERS} meters may be registered per "
+                    "database"
+                )
+            duplicate = db.execute(
+                "SELECT 1 FROM meters WHERE name = ?", (name,)
+            ).fetchone()
+            if duplicate is not None:
+                raise ValueError(f"meter {name!r} is already registered")
+            db.execute(
+                "INSERT INTO meters(name, counter, modulus, max_gap, "
+                "base_tick, base_reading) VALUES (?, ?, ?, ?, ?, ?)",
+                (name, counter, modulus, max_gap, tick, reading),
+            )
+
+    def record_meter_samples(self, name, samples):
+        """Buffer raw register samples for later settlement.
+
+        Every row of the batch is validated before anything is written, so a
+        rejected batch leaves the buffer exactly as it was. Returns the number
+        of newly stored points (identical retries are accepted but add none).
+        """
+        _identifier(name)
+        if not isinstance(samples, (list, tuple)) or not (
+            1 <= len(samples) <= _MAX_METER_BATCH
+        ):
+            raise ValueError(
+                "samples must be a list or tuple of 1 to "
+                f"{_MAX_METER_BATCH} (tick, reading) pairs"
+            )
+        parsed = []
+        ticks = set()
+        with closing(self._connect()) as probe:
+            meter = self._get_meter(probe, name)
+        modulus = meter[2]
+        base_tick = meter[4]
+        for sample in samples:
+            if not isinstance(sample, (list, tuple)) or len(sample) != 2:
+                raise ValueError("each sample must be a (tick, reading) pair")
+            tick, reading = sample
+            self._meter_int(
+                tick, minimum=0, maximum=_MAX_TICK, name="tick"
+            )
+            self._meter_int(
+                reading, minimum=0, maximum=modulus - 1, name="reading"
+            )
+            if tick in ticks:
+                raise ValueError("duplicate tick within one batch")
+            ticks.add(tick)
+            if tick <= base_tick:
+                # Baseline ticks are closed forever; the exact last-settlement
+                # retry is handled only by settle_meter, never by this buffer.
+                raise MeterSealed(
+                    "tick is at or before the meter settlement baseline"
+                )
+            parsed.append((tick, reading))
+
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            meter = self._get_meter(db, name)
+            modulus = meter[2]
+            max_gap = meter[3]
+            base_tick = meter[4]
+            buffered = meter[9]
+            # Recheck inside the lock: another connection may have advanced
+            # the baseline while this batch was being prepared.
+            for tick, _reading in parsed:
+                if tick <= base_tick:
+                    raise MeterSealed(
+                        "tick is at or before the meter settlement baseline"
+                    )
+            # One primary-key lookup per row (at most 256) keeps the cost
+            # independent of the buffer's total size.
+            additions = []
+            for tick, reading in parsed:
+                row = db.execute(
+                    "SELECT reading FROM meter_samples "
+                    "WHERE device = ? AND tick = ?",
+                    (name, tick),
+                ).fetchone()
+                if row is not None:
+                    if row[0] != reading:
+                        raise MeterSampleConflict(
+                            "tick already stored with a different reading"
+                        )
+                    continue
+                additions.append((tick, reading))
+            if buffered + len(additions) > _MAX_METER_SAMPLES:
+                raise MeterBufferFull(
+                    f"a meter holds at most {_MAX_METER_SAMPLES} unsettled "
+                    "samples"
+                )
+            if additions:
+                db.executemany(
+                    "INSERT INTO meter_samples(device, tick, reading) "
+                    "VALUES (?, ?, ?)",
+                    [(name, tick, reading) for tick, reading in additions],
+                )
+                db.execute(
+                    "UPDATE meters SET buffered = buffered + ? WHERE name = ?",
+                    (len(additions), name),
+                )
+                touched = {tick // _METER_BLOCK_SIZE for tick, _ in additions}
+                # Recompute inside the write transaction; the per-block scan is
+                # bounded by the block size, not by the buffer size.
+                for block in touched:
+                    self._recompute_block(
+                        db, name, block, modulus, max_gap
+                    )
+            return len(additions)
+
+    def meter_usage(self, name, through):
+        """Preview the usage from the current baseline through ``through``."""
+        _identifier(name)
+        self._meter_int(
+            through, minimum=0, maximum=_MAX_TICK, name="through"
+        )
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            try:
+                meter = self._get_meter(db, name)
+                modulus = meter[2]
+                max_gap = meter[3]
+                base_tick = meter[4]
+                base_reading = meter[5]
+                if through <= base_tick:
+                    raise MeterSealed(
+                        "through is at or before the settlement baseline"
+                    )
+                target = db.execute(
+                    "SELECT reading FROM meter_samples "
+                    "WHERE device = ? AND tick = ?",
+                    (name, through),
+                ).fetchone()
+                if target is None:
+                    raise ValueError(
+                        "through does not match a received sample tick"
+                    )
+                usage, gaps = self._meter_window(
+                    db, name, base_tick, base_reading, through,
+                    modulus, max_gap,
+                )
+                if gaps:
+                    raise MeterGap(
+                        "a sample pair exceeds the meter's max gap"
+                    )
+                return usage
+            finally:
+                db.execute("COMMIT")
+
+    def settle_meter(self, name, through, token):
+        """Settle one meter segment into its registered counter.
+
+        The usage from the baseline through ``through`` is applied as one
+        ordinary counted write under the existing bounds, reservation, scope
+        and feed rules, and the baseline only advances when that write
+        commits. Every state change is one transaction, so interleaved
+        connections can neither double-post nor lose samples.
+        """
+        _identifier(name)
+        self._meter_int(
+            through, minimum=0, maximum=_MAX_TICK, name="through"
+        )
+        self._validate_meter_token(token)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._txn_hook is not None:
+                self._txn_hook(db)
+            meter = self._get_meter(db, name)
+            (_meter_name, counter, modulus, max_gap, base_tick,
+             base_reading, last_token, last_tick, last_value,
+             _buffered) = meter
+
+            # The most recent successful settlement's exact retry wins over
+            # every other check, including the now-closed baseline tick.
+            if (
+                token == last_token
+                and through == last_tick
+            ):
+                return Receipt(last_value)
+            # Any other already-spent token is a conflict, including this
+            # meter's older settlement tokens, which are not retained for
+            # retry. Tokens share the database-wide receipt namespace.
+            spent = db.execute(
+                "SELECT 1 FROM receipts WHERE token = ?", (token,)
+            ).fetchone()
+            if spent is not None:
+                raise KeyConflict(
+                    "token already used for another request"
+                )
+            if through <= base_tick:
+                raise MeterSealed(
+                    "through is at or before the settlement baseline"
+                )
+            target = db.execute(
+                "SELECT reading FROM meter_samples "
+                "WHERE device = ? AND tick = ?",
+                (name, through),
+            ).fetchone()
+            if target is None:
+                raise ValueError(
+                    "through does not match a received sample tick"
+                )
+            through_reading = target[0]
+            usage, gaps = self._meter_window(
+                db, name, base_tick, base_reading, through,
+                modulus, max_gap,
+            )
+            if gaps:
+                raise MeterGap(
+                    "a sample pair exceeds the meter's max gap"
+                )
+            # A zero-usage segment is still a posted write with its own
+            # receipt, sequence number and feed delivery.
+            receipt = self._commit_new(db, token, counter, usage)
+
+            # The write is durable inside this same transaction: advance the
+            # baseline, drop the settled samples and refresh the maintained
+            # buffer count. Samples later than ``through`` stay buffered.
+            db.execute(
+                "UPDATE meters SET base_tick = ?, base_reading = ?, "
+                "last_token = ?, last_tick = ?, last_value = ? WHERE name = ?",
+                (through, through_reading, token, through, receipt.value,
+                 name),
+            )
+            cursor = db.execute(
+                "DELETE FROM meter_samples WHERE device = ? AND tick <= ?",
+                (name, through),
+            )
+            db.execute(
+                "UPDATE meters SET buffered = MAX(buffered - ?, 0) "
+                "WHERE name = ?",
+                (cursor.rowcount, name),
+            )
+            # Every block strictly below ``through``'s block is now empty and
+            # its summary can be dropped outright; the block holding through
+            # may still contain later samples and is rebuilt from raw rows.
+            # Blocks above it never lost a row.
+            last_settled_block = through // _METER_BLOCK_SIZE
+            db.execute(
+                "DELETE FROM meter_blocks WHERE device = ? AND block < ?",
+                (name, last_settled_block),
+            )
+            self._recompute_block(
+                db, name, last_settled_block, modulus, max_gap
+            )
+            return receipt
 
     # ------------------------------------------------------------------- feed
 
